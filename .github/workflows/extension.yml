@@ -26,8 +26,10 @@ jobs:
         run: |
           npx playwright install --with-deps chromium
           npm run test:browser
-      - name: Package for the Chrome Web Store
+      - name: Package for the Chrome Web Store and Firefox Add-ons
         run: npm run package
+      - name: Firefox build passes Mozilla's validator
+        run: npx web-ext lint --source-dir dist/firefox --warnings-as-errors
       - uses: actions/upload-artifact@v4
         with:
           name: shall-not-pass-extension
