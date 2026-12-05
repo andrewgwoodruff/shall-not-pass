@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Firefox:** the browser extension now runs in Firefox, Zen, and other Firefox-based browsers (Firefox 142 or later). Same features, built from the same code.
+- **Spotify:** songs get their sound back right away even when the player reports a track change twice (as Firefox's does), instead of after up to 3 seconds.
+
 ## Browser extension v0.1.0
 
 - **Browser extension (new), [in the Chrome Web Store](https://chromewebstore.google.com/detail/shall-not-pass/pkmfbbfomcbicfohbkfkoadbhimolnkd):** mutes a YouTube or Spotify web player tab during an interruption and unmutes it afterward. Chrome and other Chromium browsers. See [How the browser extension works](extension/docs/how-it-works.md). On Spotify, the tab goes quiet the instant a track ends, so the start of an interruption is never heard.

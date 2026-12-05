@@ -47,9 +47,11 @@ To watch what it does before installing, run `bash macos/shall-not-pass.sh` and 
 
 ### In your browser
 
-For Chrome, Edge, Brave, and other Chromium browsers, on Mac, Windows, or Linux. (Computers only; it isn't available on phones.)
+For Chrome, Edge, Brave, and other Chromium browsers, and for Firefox, Zen, and other Firefox-based browsers, on Mac, Windows, or Linux. (Computers only; it isn't available on phones.)
 
 **[Add it from the Chrome Web Store](https://chromewebstore.google.com/detail/shall-not-pass/pkmfbbfomcbicfohbkfkoadbhimolnkd)**
+
+**Firefox and Zen:** coming soon to Firefox Add-ons.
 
 It asks for no permissions beyond the [supported sites](#what-it-works-with), and updates itself.
 
@@ -60,6 +62,8 @@ It asks for no permissions beyond the [supported sites](#what-it-works-with), an
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and choose the `extension` folder.
 
+For Firefox, run `npm ci && npm run firefox` in the `extension` folder. It opens Firefox with the extension loaded until you close it.
+
 </details>
 
 ---
@@ -69,7 +73,7 @@ It asks for no permissions beyond the [supported sites](#what-it-works-with), an
 | Where | Works with | Status |
 |---|---|---|
 | Mac | Spotify (desktop app) | Supported. Last tested with Spotify 1.3.6 on macOS 26.6 (Apple Silicon). |
-| Browser | YouTube and Spotify's web player | New. Tested in Chrome and Edge on macOS; should work in other Chromium browsers. |
+| Browser | YouTube and Spotify's web player | New. Tested in Chrome, Edge, Firefox, and Zen on macOS; should work in other Chromium and Firefox-based browsers. |
 
 More apps and platforms are [ideas on the roadmap](ROADMAP.md), not promises.
 

@@ -98,6 +98,30 @@ test("spotify: a track change into an interruption stays quiet throughout", asyn
   await page.close();
 });
 
+// Firefox's player reports each track change twice, the second time after the
+// page already shows the new song. That must not hold the sound back.
+test("spotify: a track change reported twice still gets its sound back right away", async () => {
+  const { page, muted } = await spotifyPlaying("reported-twice");
+  await changeTrack(page);
+  await until(muted, true);
+  await become(page, nextSong);
+  await until(muted, false);
+  await changeTrack(page); // the second report, for the song already on screen
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(await muted(), false);
+  await page.close();
+});
+
+test("spotify: when the page shows the next song before the player reports it, nothing is muted", async () => {
+  const { page, muted } = await spotifyPlaying("page-first");
+  await become(page, nextSong);
+  await new Promise((r) => setTimeout(r, 300));
+  await changeTrack(page);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(await muted(), false);
+  await page.close();
+});
+
 test("spotify: the same song again gets its sound back within a few seconds", async () => {
   const { page, muted } = await spotifyPlaying("same-song");
   await changeTrack(page);

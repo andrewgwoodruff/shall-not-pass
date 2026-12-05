@@ -5,10 +5,13 @@
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
     "test:browser": "node --test \"test/e2e/*.test.js\"",
-    "package": "node scripts/package.js"
+    "package": "node scripts/package.js",
+    "lint:firefox": "npm run package && web-ext lint --source-dir dist/firefox",
+    "firefox": "npm run package && web-ext run --source-dir dist/firefox --start-url https://www.youtube.com"
   },
   "devDependencies": {
     "linkedom": "^0.18.12",
-    "playwright": "^1.56.1"
+    "playwright": "^1.56.1",
+    "web-ext": "^10.9.0"
   }
 }

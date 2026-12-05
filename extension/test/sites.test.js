@@ -53,3 +53,15 @@ test("Spotify: what's playing changes from one track to the next", async () => {
   assert.notEqual(spotify.nowPlaying(fixture("spotify-interrupted")), song);
   assert.equal(spotify.nowPlaying(page("<main></main>")), "");
 });
+
+test("Firefox manifest: same extension, Firefox's background and settings", async () => {
+  const { firefoxManifest, FIREFOX_ID } = await import("../scripts/manifests.js");
+  const chrome = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  const firefox = firefoxManifest(chrome);
+  assert.deepEqual(firefox.content_scripts, chrome.content_scripts);
+  assert.equal(firefox.version, chrome.version);
+  assert.deepEqual(firefox.background, { scripts: ["src/mute.js", "src/background.js"] });
+  assert.equal(firefox.browser_specific_settings.gecko.id, FIREFOX_ID);
+  assert.deepEqual(firefox.browser_specific_settings.gecko.data_collection_permissions, { required: ["none"] });
+  assert.equal(firefox.minimum_chrome_version, undefined);
+});
