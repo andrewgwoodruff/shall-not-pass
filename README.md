@@ -49,9 +49,7 @@ To watch what it does before installing, run `bash macos/shall-not-pass.sh` and 
 
 For Chrome, Edge, Brave, and other Chromium browsers, and for Firefox, Zen, and other Firefox-based browsers, on Mac, Windows, or Linux. (Computers only; it isn't available on phones.)
 
-**[Add it from the Chrome Web Store](https://chromewebstore.google.com/detail/shall-not-pass/pkmfbbfomcbicfohbkfkoadbhimolnkd)**
-
-**Firefox and Zen:** coming soon to Firefox Add-ons.
+**[Add it from the Chrome Web Store](https://chromewebstore.google.com/detail/shall-not-pass/pkmfbbfomcbicfohbkfkoadbhimolnkd)** · **[Add it from Firefox Add-ons](https://addons.mozilla.org/firefox/addon/shall-not-pass/)**
 
 It asks for no permissions beyond the [supported sites](#what-it-works-with), and updates itself.
 
