@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "shall-not-pass",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Stands watch so you don't have to. Silences a tab during interruptions on popular video and music sites, then brings the sound back.",
   "minimum_chrome_version": "116",
   "icons": {

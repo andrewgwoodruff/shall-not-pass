@@ -5,11 +5,11 @@
 ## ✅ Now
 
 - **Mac:** the Spotify desktop app.
-- **Browser:** YouTube and Spotify's web player, in Chrome and other Chromium browsers on Mac, Windows, and Linux. [In the Chrome Web Store](https://chromewebstore.google.com/detail/shall-not-pass/pkmfbbfomcbicfohbkfkoadbhimolnkd).
+- **Browser:** YouTube and Spotify's web player, in Chrome, Firefox, and the browsers built on them (Edge, Brave, Zen, and more) on Mac, Windows, and Linux. In the [Chrome Web Store](https://chromewebstore.google.com/detail/shall-not-pass/pkmfbbfomcbicfohbkfkoadbhimolnkd) and on [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/shall-not-pass/).
 
-## 🔭 Next: more browsers
+## 🔭 Next: Safari
 
-Firefox, then Safari. Safari also runs extensions on iPhone and iPad, so YouTube in Safari would come along too. ([#8](https://github.com/andrewgwoodruff/shall-not-pass/issues/8))
+Safari also runs extensions on iPhone and iPad, so YouTube in Safari would come along too. ([#8](https://github.com/andrewgwoodruff/shall-not-pass/issues/8))
 
 ## 💡 Later
 

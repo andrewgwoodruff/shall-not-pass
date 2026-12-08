@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## Browser extension v0.2.0
 
-- **Firefox:** the browser extension now runs in Firefox, Zen, and other Firefox-based browsers (Firefox 142 or later). Same features, built from the same code.
+- **Firefox, [on Firefox Add-ons](https://addons.mozilla.org/firefox/addon/shall-not-pass/):** the browser extension now runs in Firefox, Zen, and other Firefox-based browsers (Firefox 142 or later). Same features, built from the same code.
 - **Spotify:** songs get their sound back right away even when the player reports a track change twice (as Firefox's does), instead of after up to 3 seconds.
 
 ## Browser extension v0.1.0
