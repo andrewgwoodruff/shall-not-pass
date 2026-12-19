@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.0.1
 
 - **Mac: no more mistaking its own volume change for yours.** Spotify applies volume changes a moment after they're sent. If an interruption started right as the volume was coming back, the late change looked like you turning the volume up, so the daemon backed off and let the interruption play. The daemon now keeps track of the changes it has sent until Spotify reports them, and decides the volume from what's playing at every step. Tests replay exact event orders (`macos/shall-not-pass.sh --self-test`) and run in CI.
 

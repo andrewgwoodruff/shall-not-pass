@@ -70,7 +70,7 @@ For Firefox, run `npm ci && npm run firefox` in the `extension` folder. It opens
 
 | Where | Works with | Status |
 |---|---|---|
-| Mac | Spotify (desktop app) | Supported. Last tested with Spotify 1.3.6 on macOS 26.6 (Apple Silicon). |
+| Mac | Spotify (desktop app) | Supported. Last tested with Spotify 1.3.12 on macOS 26.6 (Apple Silicon). |
 | Browser | YouTube and Spotify's web player | New. Tested in Chrome, Edge, Firefox, and Zen on macOS; should work in other Chromium and Firefox-based browsers. |
 
 More apps and platforms are [ideas on the roadmap](ROADMAP.md), not promises.
