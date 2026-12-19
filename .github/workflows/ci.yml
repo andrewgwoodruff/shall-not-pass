@@ -26,6 +26,9 @@ jobs:
       - name: Build the embedded Swift daemon
         run: macos/shall-not-pass.sh --build
 
+      - name: Decision tests (exact event orders, including the volume races)
+        run: macos/shall-not-pass.sh --self-test
+
       - name: Daemon starts, watches, and exits cleanly on SIGTERM
         run: |
           macos/shall-not-pass.sh > daemon.log 2>&1 &
