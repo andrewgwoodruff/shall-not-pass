@@ -13,6 +13,7 @@
 # Usage: shall-not-pass.sh            run the daemon
 #        shall-not-pass.sh --build    build the Swift daemon only (exit 1 if unavailable)
 #        shall-not-pass.sh --source   print the embedded Swift source
+#        shall-not-pass.sh --self-test   build the Swift daemon and run its tests
 
 set -euo pipefail
 
@@ -72,6 +73,7 @@ build_swift() {
 case "${1:-}" in
     --build) build_swift >/dev/null; exit $? ;;
     --source) embedded SWIFT; exit 0 ;;
+    --self-test) BIN=$(build_swift) || exit 1; exec "$BIN" --self-test ;;
 esac
 
 if BIN=$(build_swift); then
@@ -378,29 +380,208 @@ func clearPersisted() {
     try? FileManager.default.removeItem(at: stateFile)
 }
 
-// MARK: - State machine
-
-enum Mode: Equatable {
-    case idle
-    case muted(savedVolume: Int)
-    case userOverride      // user moved the slider during an interruption; hands off until it ends
-}
-
-enum Source: String {
-    case notification, trackEnd, afterRestore, poll, startup
-}
+// MARK: - Decisions (no I/O)
 
 // Spotify's own ID prefix for these tracks.
 func isInterruption(_ trackID: String) -> Bool { trackID.hasPrefix("spotify:ad:") }
 
+// Spotify rounds volumes (set 85, read back 84), so two volumes within 1 are the same.
+func same(_ a: Int, _ b: Int) -> Bool { abs(a - b) <= 1 }
+
+enum Playing: Equatable {
+    case music(playing: Bool)
+    case interruption
+    case unknown            // empty track ID: transitional or stopped; never acted on
+}
+
+enum Action: Equatable {
+    case mute               // set the volume to 0; the shell reports the volume from just before
+    case setVolume(Int)     // give the volume back
+    case persist(Int)       // save the volume to give back, in case the daemon dies first
+    case clearPersisted
+    case log(String)
+}
+
+// Every decision lives here, with no clocks and no Spotify calls, so the tests
+// can replay exact sequences of events. Two rules keep it free of races:
+//
+// 1. A volume reading only means "you changed it" if the daemon didn't cause
+//    it. Spotify applies volume changes some time after they're sent, so each
+//    change the daemon sends waits in `sent` until Spotify reports it, however
+//    long that takes. A reading that matches one is the daemon's own.
+//
+// 2. The volume is decided from what's playing now, every time anything is
+//    observed: 0 during an interruption, the volume owed back once music
+//    plays. Nothing is decided on an earlier check that may have gone stale.
+struct Controller {
+    enum Phase: Equatable {
+        case music
+        case interruption
+        case handsOff       // you turned it up during an interruption; left alone until it ends
+    }
+
+    private(set) var phase: Phase = .music
+    private(set) var userVolume: Int?
+    private(set) var owed: Int?        // to give back once music plays; persisted while set
+    private(set) var lastSeen: Int?    // the last volume Spotify reported
+    private(set) var sent: [Int] = []  // sent by the daemon, not yet reported by Spotify, oldest first
+    private var lastCommand: Int?      // the most recent volume sent
+    private var owedFromRestore = false
+    private var pendingTicks = 0
+
+    init(persisted: Int? = nil) {
+        if let persisted = persisted {
+            owed = persisted
+            phase = .interruption   // until something says music is playing again
+        }
+    }
+
+    var desired: Int? {
+        switch phase {
+        case .interruption: return 0
+        case .handsOff: return nil
+        case .music: return owed
+        }
+    }
+
+    // What's playing now.
+    mutating func observe(_ playing: Playing) -> [Action] {
+        var actions: [Action] = []
+        switch playing {
+        case .unknown:
+            return []
+        case .interruption:
+            if phase == .music {
+                phase = .interruption
+                // Back-to-back interruptions keep the volume still owed from the last one.
+                owedFromRestore = owed != nil
+                let save = owed ?? userVolume ?? defaultVolume
+                owed = save
+                actions.append(.persist(save))
+            }
+        case .music(let isPlaying):
+            switch phase {
+            case .handsOff:
+                phase = .music
+                actions.append(.log("Interruption ended."))
+            case .interruption where isPlaying:
+                phase = .music
+            default:
+                break
+            }
+        }
+        return actions + reconcile()
+    }
+
+    // A volume Spotify reported.
+    mutating func observe(volume v: Int) -> [Action] {
+        var actions: [Action] = []
+        if let i = sent.firstIndex(where: { same($0, v) }) {
+            // The daemon's own change, now applied. Spotify applies changes in
+            // order, so anything sent before it was applied (or overwritten) too.
+            sent.removeFirst(i + 1)
+            pendingTicks = 0
+        } else if let seen = lastSeen, !same(seen, v) {
+            // Changed, and not by the daemon: by you.
+            switch phase {
+            case .interruption where v > 1:
+                phase = .handsOff
+                owed = nil
+                forgetSent()
+                if v > 0 { userVolume = v }
+                actions += [.clearPersisted, .log("Volume changed to \(v) during interruption. Respecting your change until it ends.")]
+            case .music:
+                if v > 0 { userVolume = v }
+                if owed != nil {
+                    // You set a volume before the daemon's restore arrived; yours wins.
+                    owed = nil
+                    forgetSent()
+                    actions.append(.clearPersisted)
+                }
+            case .handsOff:
+                if v > 0 { userVolume = v }
+            default:
+                break
+            }
+        } else if lastSeen == nil, phase == .music, owed == nil, v > 0 {
+            userVolume = v   // first look
+        }
+        lastSeen = v
+        return actions + reconcile()
+    }
+
+    // The volume from just before a mute took effect (muting reads it in the same step).
+    mutating func muted(previous p: Int) -> [Action] {
+        if let i = sent.dropLast().firstIndex(where: { same($0, p) }) {
+            sent.removeFirst(i + 1)   // an earlier change of the daemon's had already applied
+        } else if p > 1, !owedFromRestore, let o = owed, !same(o, p) {
+            // Changed during the song without a reading in between: that's your volume.
+            userVolume = p
+            owed = p
+            lastSeen = p
+            return [.persist(p)]
+        }
+        lastSeen = p
+        return p <= 1 && !owedFromRestore
+            ? [.log("Volume was already 0 (possible stale mute). Will restore to \(owed ?? defaultVolume).")]
+            : []
+    }
+
+    // The 2-second poll. A change Spotify never reports (dropped) is sent again.
+    mutating func tick() -> [Action] {
+        guard !sent.isEmpty else { return [] }
+        pendingTicks += 1
+        guard pendingTicks >= 2 else { return [] }
+        forgetSent()
+        return reconcile()
+    }
+
+    // Spotify quit: nothing sent will arrive, and its volume on relaunch is unknown.
+    mutating func spotifyQuit() {
+        forgetSent()
+        lastSeen = nil
+    }
+
+    private mutating func forgetSent() {
+        sent.removeAll()
+        lastCommand = nil
+        pendingTicks = 0
+    }
+
+    // Move Spotify toward the volume that's right for what's playing now.
+    private mutating func reconcile() -> [Action] {
+        guard let target = desired else { return [] }
+        let inFlight = lastCommand.map { same($0, target) } ?? false
+        let there = sent.isEmpty && (lastSeen.map { same($0, target) } ?? false)
+        if there {
+            if phase == .music, let o = owed {
+                // The volume is back where it belongs.
+                owed = nil
+                userVolume = o
+                owedFromRestore = false
+                lastCommand = nil
+                return [.clearPersisted]
+            }
+            return []
+        }
+        if inFlight { return [] }
+        lastCommand = target
+        sent.append(target)
+        pendingTicks = 0
+        return [target == 0 ? .mute : .setVolume(target)]
+    }
+}
+
+enum Source: String {
+    case notification, trackEnd, afterRestore, poll, startup, retry
+}
+
+// The shell around Controller: talks to Spotify, runs the timers, and carries
+// out what the controller decides. It makes no decisions of its own.
 final class Suppressor {
     private let spotify = Spotify()
-    private var mode: Mode = .idle
+    private var core: Controller
     private var lastKnownPlaying = true
-    // The volume the user chose. Spotify quantizes (set 85, read back 84), so
-    // re-reading after each restore would drift the volume down every time.
-    private var userVolume: Int?
-    private var pendingRestore: DispatchWorkItem?
     private var permissionWarned = false
     private var pollTick = 0
     private var trackEndTimer: Timer?    // fires shortly before the predicted end
@@ -409,9 +590,10 @@ final class Suppressor {
     private var restoredAt: Date?
 
     init() {
-        if let persisted = loadPersisted() {
-            mode = .muted(savedVolume: persisted.savedVolume)
-            log("Found saved volume \(persisted.savedVolume) from a previous run. Will restore when the interruption ends.")
+        let persisted = loadPersisted()?.savedVolume
+        core = Controller(persisted: persisted)
+        if let persisted = persisted {
+            log("Found saved volume \(persisted) from a previous run. Will restore when the interruption ends.")
         }
     }
 
@@ -429,10 +611,10 @@ final class Suppressor {
             self?.poll(force: true)
         }
         workspace.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            guard Self.isSpotify(note) else { return }
-            self?.cancelPendingRestore()
-            self?.permissionWarned = false
-            if case .muted = self?.mode {
+            guard let self = self, Self.isSpotify(note) else { return }
+            self.core.spotifyQuit()
+            self.permissionWarned = false
+            if self.core.owed != nil {
                 // Spotify remembers volume 0 across launches; keep the saved
                 // volume so it's restored once music plays again.
                 log("Spotify closed during an interruption. Will restore volume when it's back.")
@@ -459,6 +641,19 @@ final class Suppressor {
 
     // MARK: Inputs
 
+    private func playing(_ trackID: String, _ isPlaying: Bool) -> Playing {
+        if trackID.isEmpty { return .unknown }
+        return isInterruption(trackID) ? .interruption : .music(playing: isPlaying)
+    }
+
+    // What's playing first, then the volume: a reading is judged against what's playing.
+    private func update(_ now: Playing, volume: Int?, source: Source) {
+        carryOut(core.observe(now), source: source)
+        if let volume = volume {
+            carryOut(core.observe(volume: volume), source: source)
+        }
+    }
+
     private func handleNotification(_ info: [AnyHashable: Any]) {
         let trackID = info["Track ID"] as? String ?? ""
         let state = info["Player State"] as? String ?? ""
@@ -468,7 +663,7 @@ final class Suppressor {
             log("debug: notification \(state) \(trackID) position=\(position)s duration=\(Int(duration))ms")
         }
         lastKnownPlaying = state == "Playing"
-        evaluate(trackID: trackID, isPlaying: lastKnownPlaying, volume: nil, source: .notification)
+        update(playing(trackID, lastKnownPlaying), volume: nil, source: .notification)
 
         var remaining: TimeInterval?
         if let durationMs = info["Duration"] as? Double, durationMs > 0 {
@@ -480,6 +675,7 @@ final class Suppressor {
     private func poll(force: Bool = false, source: Source = .poll) {
         guard spotify.isRunning else { return }
         pollTick += 1
+        carryOut(core.tick(), source: .retry)
         // Nothing changes while paused, and resuming sends a notification;
         // still check occasionally in case that notification is missed.
         if !force && !lastKnownPlaying && pollTick % pausedPollEvery != 0 { return }
@@ -488,8 +684,7 @@ final class Suppressor {
         case .success(let snap):
             permissionWarned = false
             lastKnownPlaying = snap.isPlaying
-            if mode == .idle { noteVolume(snap.volume) }
-            evaluate(trackID: snap.trackID, isPlaying: snap.isPlaying, volume: snap.volume, source: source)
+            update(playing(snap.trackID, snap.isPlaying), volume: snap.volume, source: source)
             planTrackEnd(trackID: snap.trackID, isPlaying: snap.isPlaying, remaining: snap.remaining)
         case .failure(let error):
             handle(error)
@@ -505,7 +700,7 @@ final class Suppressor {
         trackEndTimer = nil
         // Only needed while music plays: interruption -> interruption needs
         // nothing, and interruption -> music is announced by a notification.
-        guard isPlaying, mode == .idle, !trackID.isEmpty, !isInterruption(trackID),
+        guard isPlaying, core.phase == .music, !trackID.isEmpty, !isInterruption(trackID),
               let remaining = remaining, remaining > 0 else { return }
         if trackEndWatch != nil { return }
 
@@ -533,7 +728,7 @@ final class Suppressor {
                 }
                 // The new track is playing (it just advanced); anything else
                 // is re-checked by the next poll.
-                self.evaluate(trackID: current, isPlaying: true, volume: nil, source: .trackEnd)
+                self.update(self.playing(current, true), volume: nil, source: .trackEnd)
             case .failure(let error):
                 self.stopTrackEndWatch()
                 self.handle(error)
@@ -561,7 +756,7 @@ final class Suppressor {
             switch self.spotify.trackID() {
             case .success(let current) where isInterruption(current):
                 self.stopTrackEndWatch()
-                self.evaluate(trackID: current, isPlaying: true, volume: nil, source: .afterRestore)
+                self.update(.interruption, volume: nil, source: .afterRestore)
             case .failure(let error):
                 self.stopTrackEndWatch()
                 self.handle(error)
@@ -579,74 +774,44 @@ final class Suppressor {
         trackEndWatch = nil
     }
 
-    private func noteVolume(_ volume: Int) {
-        guard volume > 0 else { return }
-        if let known = userVolume, abs(volume - known) <= 1 { return }
-        userVolume = volume
-    }
+    // MARK: Outputs
 
-    // MARK: Transitions
-
-    private func evaluate(trackID: String, isPlaying: Bool, volume: Int?, source: Source) {
-        if isInterruption(trackID) {
-            cancelPendingRestore()
-            switch mode {
-            case .idle:
-                mute(source: source)
-            case .muted:
-                // Volume should be 0 while muted. Anything else means the user
-                // turned it up on purpose; respect that until the interruption ends.
-                if let volume = volume, volume > 1 {
-                    log("Volume changed to \(volume) during interruption. Respecting your change until it ends.")
-                    mode = .userOverride
-                    clearPersisted()
+    private func carryOut(_ actions: [Action], source: Source) {
+        for action in actions {
+            switch action {
+            case .log(let message):
+                log(message)
+            case .persist(let volume):
+                savePersisted(PersistedState(savedVolume: volume))
+            case .clearPersisted:
+                clearPersisted()
+            case .mute:
+                stopTrackEndWatch()
+                switch spotify.muteReturningVolume() {
+                case .success(let previous):
+                    carryOut(core.muted(previous: previous), source: source)
+                    logMute(source)
+                case .failure(let error):
+                    handle(error)   // still counted as sent; the poll sends it again
                 }
-            case .userOverride:
-                break
-            }
-            return
-        }
-
-        // Empty track ID = transitional or stopped state; never act on it.
-        guard !trackID.isEmpty else { return }
-
-        switch mode {
-        case .idle:
-            break
-        case .userOverride:
-            mode = .idle
-            log("Interruption ended.")
-        case .muted:
-            if isPlaying && pendingRestore == nil {
-                scheduleRestore(source: source)
+            case .setVolume(let volume):
+                if case .failure(let error) = spotify.setVolume(volume) {
+                    handle(error)
+                    continue
+                }
+                logRestore(volume, source)
+                restoredAt = Date()
+                watchAfterRestore()
+                // Spotify may already report it; if not, a later reading will.
+                if case .success(let now) = spotify.volume() {
+                    carryOut(core.observe(volume: now), source: source)
+                }
             }
         }
     }
 
-    private func mute(source: Source) {
-        stopTrackEndWatch()
-        // Persist the best-known volume first, so a crash between here and
-        // the mute can't lose it; corrected below once the real value is read.
-        let known = userVolume ?? defaultVolume
-        savePersisted(PersistedState(savedVolume: known))
-
-        let current: Int
-        switch spotify.muteReturningVolume() {
-        case .success(let volume): current = volume
-        case .failure(let error):
-            handle(error)
-            clearPersisted()
-            return
-        }
-
-        noteVolume(current)
-        let saved = userVolume ?? defaultVolume
-        if saved != known { savePersisted(PersistedState(savedVolume: saved)) }
-        if current <= 0 {
-            log("Volume was already 0 (possible stale mute). Will restore to \(saved).")
-        }
-        mode = .muted(savedVolume: saved)
-
+    private func logMute(_ source: Source) {
+        let saved = core.owed ?? defaultVolume
         switch source {
         case .trackEnd:
             if let end = predictedEnd {
@@ -660,64 +825,22 @@ final class Suppressor {
             log("Interruption detected \(ms)ms after music resumed. Muted. (saved volume: \(saved))")
         case .poll:
             log("Interruption detected by the 2s check (not at a track end). Muted. (saved volume: \(saved))")
+        case .retry:
+            log("Spotify didn't apply the mute. Muted again.")
         case .notification, .startup:
             log("Interruption detected. Muted. (saved volume: \(saved))")
         }
     }
 
-    // Restores right away, but re-checks the current track first so a stale
-    // or out-of-order event can't unmute an interruption.
-    private func scheduleRestore(source: Source) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            self.pendingRestore = nil
-            self.verifyAndRestore(source: source)
+    private func logRestore(_ volume: Int, _ source: Source) {
+        switch source {
+        case .poll:
+            log("Interruption ended (detected by backup poll; notification was missed). Volume restored to \(volume).")
+        case .retry:
+            log("Spotify didn't apply the restore. Restored to \(volume) again.")
+        default:
+            log("Interruption ended. Volume restored to \(volume).")
         }
-        pendingRestore = work
-        DispatchQueue.main.async(execute: work)
-    }
-
-    private func cancelPendingRestore() {
-        pendingRestore?.cancel()
-        pendingRestore = nil
-    }
-
-    private func verifyAndRestore(source: Source) {
-        guard case .muted(let saved) = mode else { return }
-        switch spotify.trackID() {
-        case .success(let current):
-            guard !current.isEmpty, !isInterruption(current) else { return }
-            if debug { log("debug: restoring for \(current)") }
-            if restore(to: saved, source: source) {
-                restoredAt = Date()
-                watchAfterRestore()
-            }
-        case .failure(let error):
-            handle(error)
-        }
-    }
-
-    // Sets the volume once and trusts the result (within Spotify's ±1
-    // quantization). A failure leaves mode as .muted, so the next poll retries.
-    @discardableResult
-    private func restore(to saved: Int, source: Source) -> Bool {
-        if case .failure(let error) = spotify.setVolume(saved) {
-            handle(error)
-            return false
-        }
-        if case .success(let actual) = spotify.volume(), abs(actual - saved) > 1 {
-            log("Volume restore failed (expected \(saved), got \(actual)). Will retry.")
-            return false
-        }
-        mode = .idle
-        userVolume = saved
-        clearPersisted()
-        if source == .poll {
-            log("Interruption ended (detected by backup poll; notification was missed). Volume restored to \(saved).")
-        } else {
-            log("Interruption ended. Volume restored to \(saved).")
-        }
-        return true
     }
 
     private func handle(_ error: ScriptError) {
@@ -738,17 +861,23 @@ final class Suppressor {
 
     func shutdown() {
         log("Shutting down. Restoring volume...")
-        cancelPendingRestore()
-        if case .muted(let saved) = mode {
+        stopTrackEndWatch()
+        if let owed = core.owed {
             // If this fails (or Spotify isn't running), the saved volume stays
             // on disk and the next start restores it.
             var restored = false
             for attempt in 1...3 where !restored {
-                if attempt > 1 { usleep(200_000) }
-                restored = restore(to: saved, source: .notification)
+                if attempt > 1 { usleep(300_000) }
+                if case .success = spotify.setVolume(owed),
+                   case .success(let now) = spotify.volume(), same(now, owed) {
+                    restored = true
+                }
             }
-            if !restored {
-                log("Could not restore volume before exiting. It will be restored to \(saved) on next start.")
+            if restored {
+                clearPersisted()
+                log("Volume restored to \(owed).")
+            } else {
+                log("Could not confirm the volume before exiting. It will be restored to \(owed) on next start.")
             }
         }
         log("Goodbye.")
@@ -756,7 +885,171 @@ final class Suppressor {
     }
 }
 
+// MARK: - Self-test
+
+// Replays exact sequences of events through Controller. Run with --self-test.
+func runSelfTests() -> Bool {
+    var failures = 0
+    var current = ""
+    func check(_ ok: Bool, _ what: String, line: Int = #line) {
+        if !ok {
+            failures += 1
+            print("FAIL [\(current)] line \(line): \(what)")
+        }
+    }
+    func test(_ name: String, _ body: () -> Void) {
+        current = name
+        let before = failures
+        body()
+        print("\(failures == before ? "ok  " : "FAIL") \(name)")
+    }
+    // Music playing at 72, then an interruption muted and the mute applied.
+    func mutedAt72() -> Controller {
+        var c = Controller()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 72)
+        _ = c.observe(.interruption)
+        _ = c.muted(previous: 72)
+        _ = c.observe(volume: 0)
+        return c
+    }
+
+    test("mutes an interruption and restores the volume after") {
+        var c = Controller()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 72)
+        check(c.observe(.interruption) == [.persist(72), .mute], "mute on interruption")
+        check(c.muted(previous: 72) == [], "nothing more to do")
+        check(c.observe(volume: 0) == [], "the mute is the daemon's own")
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restore when music plays")
+        check(c.observe(volume: 71) == [.clearPersisted], "restore applied (Spotify rounds to 71)")
+        check(c.owed == nil && c.userVolume == 72 && c.phase == .music, "back to normal at 72")
+    }
+
+    // 2026-12-19: interruption A ends, the restore is sent but Spotify still
+    // reports 0, interruption B starts, and only then does Spotify apply the
+    // restore. The old daemon read that as you turning it up and let B play.
+    test("a restore applied late, during the next interruption, isn't mistaken for you") {
+        var c = mutedAt72()
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restore sent")
+        check(c.observe(volume: 0) == [], "Spotify hasn't applied it yet")
+        check(c.observe(.interruption) == [.persist(72), .mute], "B is muted at once, even with the restore in flight")
+        check(c.muted(previous: 0) == [], "no 'stale mute' warning")
+        check(c.observe(volume: 71) == [], "the late restore is the daemon's own")
+        check(c.phase == .interruption, "still muting B, not hands-off")
+        check(c.observe(volume: 0) == [], "the mute lands")
+        check(c.owed == 72, "still owes your 72")
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restored after B")
+    }
+
+    test("the same race, when the late restore lands before the mute is sent") {
+        var c = mutedAt72()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 0)
+        _ = c.observe(.interruption)
+        check(c.muted(previous: 71) == [], "the volume just before muting was the daemon's restore")
+        check(c.sent == [0], "only the mute is still on its way")
+        check(c.observe(volume: 0) == [] && c.phase == .interruption, "B stays muted")
+    }
+
+    test("a reading from just before the mute applied isn't mistaken for you") {
+        var c = Controller()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 72)
+        _ = c.observe(.interruption)
+        _ = c.muted(previous: 72)
+        check(c.observe(volume: 71) == [], "71 is still your 72, unchanged")
+        check(c.phase == .interruption, "still muting")
+    }
+
+    test("turning it up yourself during an interruption is respected until it ends") {
+        var c = mutedAt72()
+        let a = c.observe(volume: 40)
+        check(a.first == .clearPersisted && c.phase == .handsOff, "hands off")
+        check(c.observe(volume: 45) == [], "and stays hands off")
+        check(c.observe(.interruption) == [], "even into the next interruption")
+        check(c.observe(.music(playing: true)) == [.log("Interruption ended.")], "no restore over your choice")
+        check(c.userVolume == 45 && c.owed == nil, "your 45 stands")
+    }
+
+    test("a volume you set during music is the one restored") {
+        var c = Controller()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 72)
+        _ = c.observe(volume: 50)
+        check(c.observe(.interruption) == [.persist(50), .mute], "saves 50")
+    }
+
+    test("a volume you changed between readings is picked up when muting") {
+        var c = Controller()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 72)
+        _ = c.observe(.interruption)
+        check(c.muted(previous: 60) == [.persist(60)], "saves 60, the volume just before the mute")
+        _ = c.observe(volume: 0)
+        check(c.observe(.music(playing: true)) == [.setVolume(60)], "restores 60")
+    }
+
+    test("a volume you set before the restore lands wins") {
+        var c = mutedAt72()
+        _ = c.observe(.music(playing: true))
+        check(c.observe(volume: 30) == [.clearPersisted], "your 30 replaces the restore")
+        check(c.owed == nil && c.userVolume == 30, "nothing owed")
+        check(c.observe(.music(playing: true)) == [], "no further changes")
+    }
+
+    test("a change Spotify never applies is sent again by the poll") {
+        var c = Controller()
+        _ = c.observe(.music(playing: true))
+        _ = c.observe(volume: 72)
+        _ = c.observe(.interruption)
+        _ = c.muted(previous: 72)
+        _ = c.observe(volume: 72)
+        check(c.tick() == [], "give it one more poll")
+        check(c.tick() == [.mute], "then mute again")
+    }
+
+    test("paused on a song after an interruption: no restore until it plays") {
+        var c = mutedAt72()
+        check(c.observe(.music(playing: false)) == [], "still quiet while paused")
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restored when it plays")
+    }
+
+    test("a volume saved by a previous run is restored when music plays") {
+        var c = Controller(persisted: 72)
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restore")
+        check(c.observe(volume: 72) == [.clearPersisted], "done")
+    }
+
+    test("a volume saved by a previous run, mid-interruption, keeps it muted") {
+        var c = Controller(persisted: 72)
+        check(c.observe(.interruption) == [.mute], "mute")
+        check(c.muted(previous: 0).count == 1, "notes the volume was already 0")
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restore after")
+    }
+
+    test("Spotify quits mid-interruption and comes back") {
+        var c = mutedAt72()
+        c.spotifyQuit()
+        check(c.observe(.music(playing: true)) == [.setVolume(72)], "restore on return")
+        check(c.observe(volume: 72) == [.clearPersisted], "done")
+    }
+
+    test("nothing is done on an unknown track") {
+        var c = mutedAt72()
+        check(c.observe(.unknown) == [], "no change")
+        check(c.phase == .interruption, "still muted")
+    }
+
+    print(failures == 0 ? "All tests passed." : "\(failures) check(s) failed.")
+    return failures == 0
+}
+
 // MARK: - Main
+
+if CommandLine.arguments.dropFirst().first == "--self-test" {
+    exit(runSelfTests() ? 0 : 1)
+}
 
 // Keep macOS from coalescing or throttling the poll timer (App Nap).
 let activity = ProcessInfo.processInfo.beginActivity(

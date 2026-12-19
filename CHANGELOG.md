@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Mac: no more mistaking its own volume change for yours.** Spotify applies volume changes a moment after they're sent. If an interruption started right as the volume was coming back, the late change looked like you turning the volume up, so the daemon backed off and let the interruption play. The daemon now keeps track of the changes it has sent until Spotify reports them, and decides the volume from what's playing at every step. Tests replay exact event orders (`macos/shall-not-pass.sh --self-test`) and run in CI.
+
 ## Browser extension v0.2.0
 
 - **Firefox, [on Firefox Add-ons](https://addons.mozilla.org/firefox/addon/shall-not-pass/):** the browser extension now runs in Firefox, Zen, and other Firefox-based browsers (Firefox 142 or later). Same features, built from the same code.
